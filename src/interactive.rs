@@ -234,7 +234,7 @@ fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
         Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(6),
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Length(help_height),
         ])
     } else {
@@ -1271,61 +1271,45 @@ impl SearchMode {
 }
 
 fn contains_match_score(record: &ProcessRecord, query: &str) -> Option<i64> {
-    if query.trim().is_empty() {
-        return Some(0);
-    }
-
-    let ports = format_ports_inline(&record.ports);
-    let pid = record.pid.as_u32().to_string();
-    let fields = [
-        record.app_name.as_str(),
-        record.name.as_str(),
-        record.cmd.as_str(),
-        ports.as_str(),
-        pid.as_str(),
-    ];
-    let query = query.to_lowercase();
-
-    fields
-        .into_iter()
-        .filter_map(|field| contains_score(field, &query))
-        .max()
+    record_match_score(record, query, contains_score)
 }
 
 fn contains_score(field: &str, query: &str) -> Option<i64> {
     let haystack = field.to_lowercase();
-    haystack.find(query).map(|index| {
-        let len_bonus = (query.chars().count() as i64) * 8;
+    let needle = query.to_lowercase();
+    haystack.find(&needle).map(|index| {
+        let len_bonus = (needle.chars().count() as i64) * 8;
         let start_bonus = 100_i64.saturating_sub(index as i64);
         len_bonus + start_bonus
     })
 }
 
 fn fuzzy_match_score(record: &ProcessRecord, query: &str) -> Option<i64> {
+    record_match_score(record, query, fuzzy_score)
+}
+
+fn record_match_score(
+    record: &ProcessRecord,
+    query: &str,
+    scorer: fn(&str, &str) -> Option<i64>,
+) -> Option<i64> {
     if query.trim().is_empty() {
         return Some(0);
     }
 
     let ports = format_ports_inline(&record.ports);
-    let fields = [
+    let pid = record.pid.as_u32().to_string();
+
+    [
         record.app_name.as_str(),
         record.name.as_str(),
-        record.cmd.as_str(),
         ports.as_str(),
-    ];
-
-    let mut best = None;
-    for field in fields {
-        if let Some(score) = fuzzy_score(field, query) {
-            best = Some(best.map_or(score, |current: i64| current.max(score)));
-        }
-    }
-
-    if let Some(score) = fuzzy_score(&record.pid.as_u32().to_string(), query) {
-        best = Some(best.map_or(score, |current: i64| current.max(score)));
-    }
-
-    best
+        pid.as_str(),
+    ]
+    .into_iter()
+    .chain(record.cmd_terms.iter().map(String::as_str))
+    .filter_map(|field| scorer(field, query))
+    .max()
 }
 
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i64> {
@@ -1397,12 +1381,14 @@ mod tests {
     use crate::process::ProcessRecord;
 
     fn sample_record() -> ProcessRecord {
+        let cmd = "chrome.exe --profile".to_string();
         ProcessRecord {
             pid: Pid::from_u32(42),
             start_time: 1,
             app_name: "chrome".to_string(),
             name: "chrome.exe".to_string(),
-            cmd: "chrome.exe --profile".to_string(),
+            cmd_terms: crate::process::searchable_cmd_terms_from_str(&cmd),
+            cmd,
             cpu_usage: 12.5,
             memory_bytes: 512 * 1024 * 1024,
             ports: BTreeSet::from([9222]),
@@ -1414,8 +1400,51 @@ mod tests {
         let record = sample_record();
         assert!(fuzzy_match_score(&record, "chrm").is_some());
         assert!(fuzzy_match_score(&record, "922").is_some());
-        assert!(fuzzy_match_score(&record, "cexp").is_some());
+        assert!(fuzzy_match_score(&record, "cexe").is_some());
+        assert!(fuzzy_match_score(&record, "profile").is_none());
         assert!(fuzzy_match_score(&record, "firefox").is_none());
+    }
+
+    #[test]
+    fn filter_ignores_path_directories_and_cli_arguments() {
+        let cmd = "/Users/super/.local/share/mise/installs/node/26/bin/node \
+            /Users/super/.local/share/harness-testkit/claude/node/node_modules/.bin/playwright-mcp \
+            --executable-path /Users/super/.local/share/harness-testkit/claude/browsers/chrome"
+            .to_string();
+        let record = ProcessRecord {
+            pid: Pid::from_u32(40244),
+            start_time: 1,
+            app_name: "node".to_string(),
+            name: "node".to_string(),
+            cmd_terms: crate::process::searchable_cmd_terms_from_str(&cmd),
+            cmd,
+            cpu_usage: 0.0,
+            memory_bytes: 62 * 1024 * 1024,
+            ports: BTreeSet::new(),
+        };
+
+        assert!(contains_match_score(&record, "claude").is_none());
+        assert!(fuzzy_match_score(&record, "claude").is_none());
+        assert!(contains_match_score(&record, "playwright-mcp").is_some());
+        assert!(fuzzy_match_score(&record, "pwmcp").is_some());
+    }
+
+    #[test]
+    fn selector_shows_command_line_in_details_pane() {
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut state = AppState::new(vec![sample_record()], false);
+        terminal
+            .draw(|frame| super::draw(frame, &mut state))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Command: chrome.exe --profile"));
     }
 
     #[test]
@@ -1502,6 +1531,7 @@ mod tests {
         second.app_name = "firefox".to_string();
         second.name = "firefox.exe".to_string();
         second.cmd = "firefox.exe".to_string();
+        second.cmd_terms = crate::process::searchable_cmd_terms_from_str(&second.cmd);
         let records = vec![sample_record(), second];
         let mut state = AppState::new(records, false);
         state.push_query('c');

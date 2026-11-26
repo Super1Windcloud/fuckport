@@ -72,6 +72,7 @@ pub struct ProcessRecord {
     pub app_name: String,
     pub name: String,
     pub cmd: String,
+    pub cmd_terms: Vec<String>,
     pub cpu_usage: f32,
     pub memory_bytes: u64,
     pub ports: BTreeSet<u16>,
@@ -194,19 +195,23 @@ impl ProcessCatalog {
             .system
             .processes()
             .values()
-            .map(|process| ProcessRecord {
-                pid: process.pid(),
-                start_time: process.start_time(),
-                app_name: app_names.for_process(process),
-                name: process.name().to_string_lossy().into_owned(),
-                cmd: join_cmd(process.cmd()),
-                cpu_usage: process.cpu_usage(),
-                memory_bytes: process_memory_bytes(process),
-                ports: self
-                    .ports_by_pid
-                    .get(&process.pid())
-                    .cloned()
-                    .unwrap_or_default(),
+            .map(|process| {
+                let raw_cmd = process.cmd();
+                ProcessRecord {
+                    pid: process.pid(),
+                    start_time: process.start_time(),
+                    app_name: app_names.for_process(process),
+                    name: process.name().to_string_lossy().into_owned(),
+                    cmd: join_cmd(raw_cmd),
+                    cmd_terms: searchable_cmd_terms(raw_cmd),
+                    cpu_usage: process.cpu_usage(),
+                    memory_bytes: process_memory_bytes(process),
+                    ports: self
+                        .ports_by_pid
+                        .get(&process.pid())
+                        .cloned()
+                        .unwrap_or_default(),
+                }
             })
             .collect::<Vec<_>>();
 
@@ -279,8 +284,8 @@ impl ProcessCatalog {
                 }
 
                 let name = process.name().to_string_lossy();
-                let cmd = join_cmd(process.cmd());
-                if name_matches(&name, &cmd, needle, case_sensitive) {
+                let cmd_terms = searchable_cmd_terms(process.cmd());
+                if name_matches_terms(&name, &cmd_terms, needle, case_sensitive) {
                     Some(process.pid())
                 } else {
                     None
@@ -553,25 +558,353 @@ fn reverse_port_map(port_map: &BTreeMap<u16, BTreeSet<Pid>>) -> BTreeMap<Pid, BT
     result
 }
 
+#[cfg(test)]
 fn name_matches(name: &str, cmd: &str, needle: &str, case_sensitive: bool) -> bool {
+    let cmd_terms = searchable_cmd_terms_from_str(cmd);
+    name_matches_terms(name, &cmd_terms, needle, case_sensitive)
+}
+
+fn name_matches_terms(
+    name: &str,
+    cmd_terms: &[String],
+    needle: &str,
+    case_sensitive: bool,
+) -> bool {
     let smart_case = case_sensitive || needle.chars().any(|char| char.is_uppercase());
     let query = if smart_case {
         needle.to_string()
     } else {
         needle.to_lowercase()
     };
-    let haystack_name = if smart_case {
-        name.to_string()
-    } else {
-        name.to_lowercase()
-    };
-    let haystack_cmd = if smart_case {
-        cmd.to_string()
-    } else {
-        cmd.to_lowercase()
+    let normalize = |value: &str| {
+        if smart_case {
+            value.to_string()
+        } else {
+            value.to_lowercase()
+        }
     };
 
-    haystack_name.contains(&query) || haystack_cmd.contains(&query)
+    normalize(name).contains(&query)
+        || cmd_terms
+            .iter()
+            .any(|term| normalize(term).contains(&query))
+}
+
+/// Extracts searchable executable, module, and entry-script names from OS command arguments,
+/// excluding directory path prefixes, CLI flags, and trailing arguments.
+pub(crate) fn searchable_cmd_terms(args: &[OsString]) -> Vec<String> {
+    let owned = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let refs = owned.iter().map(String::as_str).collect::<Vec<_>>();
+    extract_cmd_terms(&refs)
+}
+
+/// Splits a joined command string on whitespace and extracts searchable command terms.
+#[cfg(test)]
+pub(crate) fn searchable_cmd_terms_from_str(cmd: &str) -> Vec<String> {
+    let refs = cmd.split_whitespace().collect::<Vec<_>>();
+    extract_cmd_terms(&refs)
+}
+
+fn extract_cmd_terms(args: &[&str]) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index].trim();
+        if arg.is_empty() {
+            index += 1;
+            continue;
+        }
+
+        let base = cmd_basename(arg);
+        if !base.is_empty() {
+            terms.push(base.to_string());
+        }
+
+        let normalized = normalize_command_name(base);
+        index += 1;
+
+        if is_wrapper_command(&normalized) {
+            index = skip_wrapper_preamble(args, index, &normalized);
+            continue;
+        }
+
+        if is_runtime_or_runner(&normalized) {
+            extract_runtime_entry(args, index, &normalized, &mut terms);
+        }
+        break;
+    }
+
+    terms
+}
+
+fn cmd_basename(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+fn normalize_command_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn is_flag(token: &str) -> bool {
+    token.starts_with('-') && token.len() > 1
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && !key.contains(['/', '\\'])
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_wrapper_command(name: &str) -> bool {
+    matches!(
+        name,
+        "env" | "sudo" | "doas" | "nohup" | "exec" | "time" | "nice" | "timeout" | "caffeinate"
+    )
+}
+
+fn skip_wrapper_preamble(args: &[&str], mut index: usize, wrapper: &str) -> usize {
+    while index < args.len() {
+        let token = args[index].trim();
+        if token.is_empty() {
+            index += 1;
+            continue;
+        }
+        if token == "--" {
+            return index + 1;
+        }
+        if is_flag(token) {
+            let takes_value = matches!(
+                (wrapper, token),
+                ("env", "-u" | "-C" | "-S" | "--unset" | "--chdir")
+                    | (
+                        "sudo" | "doas",
+                        "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t"
+                    )
+                    | ("nice", "-n")
+                    | ("timeout", "-s" | "-k" | "--signal" | "--kill-after")
+                    | ("caffeinate", "-w")
+            );
+            index += if takes_value { 2 } else { 1 };
+            continue;
+        }
+        if wrapper == "env" && is_env_assignment(token) {
+            index += 1;
+            continue;
+        }
+        if wrapper == "timeout" && token.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    index
+}
+
+fn is_runtime_or_runner(name: &str) -> bool {
+    matches!(
+        name,
+        "node"
+            | "nodejs"
+            | "bun"
+            | "deno"
+            | "tsx"
+            | "ts-node"
+            | "nodemon"
+            | "pm2"
+            | "electron"
+            | "python"
+            | "python2"
+            | "python3"
+            | "pypy"
+            | "pypy3"
+            | "uv"
+            | "uvx"
+            | "pip"
+            | "pip3"
+            | "pipx"
+            | "poetry"
+            | "pdm"
+            | "hatch"
+            | "uvicorn"
+            | "gunicorn"
+            | "celery"
+            | "flask"
+            | "ruby"
+            | "jruby"
+            | "bundle"
+            | "rails"
+            | "rake"
+            | "perl"
+            | "php"
+            | "composer"
+            | "lua"
+            | "luajit"
+            | "rscript"
+            | "julia"
+            | "elixir"
+            | "mix"
+            | "erl"
+            | "java"
+            | "javaw"
+            | "dotnet"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "pwsh"
+            | "powershell"
+            | "npx"
+            | "bunx"
+            | "pnpx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "cargo"
+            | "go"
+    ) || has_versioned_prefix(name, "python")
+        || has_versioned_prefix(name, "pypy")
+        || has_versioned_prefix(name, "ruby")
+        || has_versioned_prefix(name, "php")
+        || has_versioned_prefix(name, "node")
+}
+
+fn has_versioned_prefix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+}
+
+fn extract_runtime_entry(args: &[&str], mut index: usize, runtime: &str, terms: &mut Vec<String>) {
+    while index < args.len() {
+        let token = args[index].trim();
+        if token.is_empty() {
+            index += 1;
+            continue;
+        }
+        if token == "--" {
+            break;
+        }
+
+        if is_flag(token) {
+            if is_inline_code_flag(runtime, token) {
+                break;
+            }
+            if is_target_flag(runtime, token) {
+                if let Some(target) = args.get(index + 1).map(|value| value.trim())
+                    && !target.is_empty()
+                {
+                    push_entry_term(target, terms);
+                }
+                break;
+            }
+            index += if flag_takes_value(runtime, token) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+
+        if is_subcommand_passthrough(runtime, token) {
+            index += 1;
+            continue;
+        }
+
+        push_entry_term(token, terms);
+        break;
+    }
+}
+
+fn is_inline_code_flag(runtime: &str, flag: &str) -> bool {
+    if runtime == "java" || runtime == "javaw" {
+        return false;
+    }
+    matches!(flag, "-e" | "--eval" | "-p" | "--print" | "-c")
+}
+
+fn is_target_flag(runtime: &str, flag: &str) -> bool {
+    match runtime {
+        r if r.starts_with("python") || r.starts_with("pypy") => flag == "-m",
+        "java" | "javaw" => matches!(flag, "-jar" | "-m" | "--module"),
+        _ => false,
+    }
+}
+
+fn flag_takes_value(runtime: &str, flag: &str) -> bool {
+    if flag.contains('=') {
+        return false;
+    }
+    match runtime {
+        "java" | "javaw" => matches!(
+            flag,
+            "-cp" | "-classpath" | "--class-path" | "-p" | "--module-path"
+        ),
+        r if r.starts_with("python") || r.starts_with("pypy") => {
+            matches!(flag, "-W" | "-X" | "--check-hash-based-pycs")
+        }
+        _ => matches!(
+            flag,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "--conditions"
+                | "-C"
+                | "--env-file"
+                | "--title"
+                | "--max-old-space-size"
+                | "--inspect"
+                | "--inspect-brk"
+                | "-I"
+                | "--from"
+                | "--with"
+                | "--python"
+                | "--directory"
+                | "--cwd"
+                | "--prefix"
+                | "--filter"
+                | "--manifest-path"
+                | "--package"
+        ),
+    }
+}
+
+fn is_subcommand_passthrough(runtime: &str, token: &str) -> bool {
+    match runtime {
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(token, "run" | "exec" | "x"),
+        "uv" => matches!(token, "run" | "tool"),
+        "cargo" | "go" => matches!(token, "run" | "test"),
+        _ => false,
+    }
+}
+
+fn push_entry_term(token: &str, terms: &mut Vec<String>) {
+    // Preserve scoped package names like `@scope/pkg`, otherwise strip path directories.
+    let is_scoped_pkg = token.starts_with('@') && !token.contains('\\');
+    let term = if is_scoped_pkg {
+        token
+    } else {
+        cmd_basename(token)
+    };
+    if !term.is_empty() {
+        terms.push(term.to_string());
+    }
 }
 
 fn canonical_directory(directory: &StdPath) -> AppResult<PathBuf> {
@@ -1044,6 +1377,79 @@ mod tests {
             "http.server",
             false
         ));
+    }
+
+    #[test]
+    fn command_line_matching_ignores_directory_paths_and_arguments() {
+        let cmd = [
+            "/Users/super/.local/share/mise/installs/node/26/bin/node",
+            "/Users/super/.local/share/harness-testkit/claude/node/node_modules/.bin/playwright-mcp",
+            "--executable-path",
+            "/Users/super/.local/share/harness-testkit/claude/browsers/chromium-1248/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        ]
+        .map(std::ffi::OsString::from);
+
+        let terms = super::searchable_cmd_terms(&cmd);
+        assert_eq!(terms, vec!["node", "playwright-mcp"]);
+        assert!(!super::name_matches_terms("node", &terms, "claude", false));
+        assert!(super::name_matches_terms(
+            "node",
+            &terms,
+            "playwright-mcp",
+            false
+        ));
+    }
+
+    #[test]
+    fn command_line_matching_handles_wrappers_flags_and_spaces_in_paths() {
+        let env_cmd = [
+            "/usr/bin/env",
+            "NODE_ENV=production",
+            "/Users/super/My Claude Workspace/bin/node",
+            "--max-old-space-size=4096",
+            "-r",
+            "dotenv/config",
+            "/Users/super/My Claude Workspace/dist/server.js",
+            "--dir",
+            "/Users/super/claude",
+        ]
+        .map(std::ffi::OsString::from);
+        let env_terms = super::searchable_cmd_terms(&env_cmd);
+        assert_eq!(env_terms, vec!["env", "node", "server.js"]);
+
+        let java_cmd = [
+            "/usr/bin/java",
+            "-Xmx512m",
+            "-jar",
+            "/opt/claude/gateway.jar",
+            "--spring.profiles.active=claude",
+        ]
+        .map(std::ffi::OsString::from);
+        assert_eq!(
+            super::searchable_cmd_terms(&java_cmd),
+            vec!["java", "gateway.jar"]
+        );
+
+        let inline_cmd =
+            ["/bin/zsh", "-c", "cd /Users/super/claude && ls"].map(std::ffi::OsString::from);
+        assert_eq!(super::searchable_cmd_terms(&inline_cmd), vec!["zsh"]);
+
+        let plain_bin = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "--user-data-dir=/Users/super/claude/profile",
+        ]
+        .map(std::ffi::OsString::from);
+        assert_eq!(
+            super::searchable_cmd_terms(&plain_bin),
+            vec!["Google Chrome"]
+        );
+
+        let exporter =
+            ["node_exporter", "--path.rootfs", "/Users/super/claude"].map(std::ffi::OsString::from);
+        assert_eq!(
+            super::searchable_cmd_terms(&exporter),
+            vec!["node_exporter"]
+        );
     }
 
     #[test]
